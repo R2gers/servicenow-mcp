@@ -57,7 +57,19 @@ Restart Claude Code after setup.
 
 > **Tip:** If `pip3` is not found, try `python3 -m pip install ...` instead.
 
-### Option C: The plugin (no terminal, no hand-written `.env`)
+### Team workspaces: several instances in one shared folder
+
+A team can work from one repository that holds its rules, skills and notes, with one folder per instance under `instances/`. In that folder:
+
+```
+servicenow-mcp-setup --add-instance acme-dev   # wizard: writes instances/acme-dev/.env
+servicenow-mcp-setup --instances               # list them, * marks the one in use
+servicenow-mcp-setup --use acme-test           # switch, then restart Claude Code
+```
+
+When a folder has no `.env` of its own but has `instances/`, the server works on the only instance there, or on the one chosen with `--use`. With several and none chosen it refuses to guess. The choice is kept in `.sn-instance`, which, like every `.env`, is added to `.gitignore`.
+
+### Option C: The plugin (experimental)
 
 This repository is also a Claude Code plugin marketplace. The `servicenow-instances` plugin adds a pane that installs the server, creates a folder and `.env` for each instance from a form, and tests the connection.
 

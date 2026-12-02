@@ -628,6 +628,107 @@ check("Doctor reports a missing .env", not out["ok"] and ".env" in out["error"],
 srv._env_loaded = True
 srv._env_error = None
 
+
+print("\n--- Reads are retried on a server error, writes never ---")
+slept = []
+srv._sleep = lambda attempt: slept.append(attempt)
+
+
+class Flaky:
+    """Answers the given statuses in turn, then 200."""
+
+    def __init__(self, statuses):
+        self.statuses = list(statuses)
+        self.seen = []
+
+    def __call__(self, method, url, **kw):
+        self.seen.append(method)
+        status = self.statuses.pop(0) if self.statuses else 200
+        return FakeResponse(status, {"result": [{"sys_id": REC}]} if status == 200 else {"error": {"message": "boom"}})
+
+
+flaky = Flaky([500])
+srv.requests.request = flaky
+out = srv._dispatch("sn_query", {"table": "incident"})
+check("A read that fails once succeeds on the retry", out == [{"sys_id": REC}] and flaky.seen == ["GET", "GET"], str(flaky.seen))
+
+flaky = Flaky([500, 503, 502, 500])
+srv.requests.request = flaky
+try:
+    srv._dispatch("sn_query", {"table": "incident"})
+    message = ""
+except RuntimeError as e:
+    message = str(e)
+check("A read that keeps failing stops after three tries and says so",
+      flaky.seen == ["GET"] * 3 and "Tried 3 times" in message, message)
+
+flaky = Flaky([401])
+srv.requests.request = flaky
+try:
+    srv._dispatch("sn_query", {"table": "incident"})
+except RuntimeError:
+    pass
+check("A refused login is not retried", flaky.seen == ["GET"], str(flaky.seen))
+
+srv.os.environ["SERVICENOW_UPDATE_SET_CHECK"] = "off"
+flaky = Flaky([500])
+srv.requests.request = flaky
+try:
+    srv._dispatch("sn_create_record", {"table": "incident", "data": {"short_description": "x"}})
+    message = ""
+except RuntimeError as e:
+    message = str(e)
+check("A write that fails is never sent twice", flaky.seen == ["POST"] and "Not retried" in message, message)
+srv.os.environ["SERVICENOW_UPDATE_SET_CHECK"] = "on"
+slept.clear()
+
+print("\n--- Team workspace: which instance a folder works on ---")
+import io
+from dotenv import dotenv_values
+
+with _tempfile.TemporaryDirectory() as _ws:
+    ws = _Path(_ws)
+    path, problem = srv.resolve_env_file(str(ws))
+    check("A plain folder still means ./.env", path == str(ws / ".env") and problem is None, str((path, problem)))
+
+    (ws / "instances").mkdir()
+    path, problem = srv.resolve_env_file(str(ws))
+    check("An empty workspace says how to add an instance", path is None and "--add-instance" in problem, str(problem))
+
+    for name in ("dev", "test"):
+        (ws / "instances" / name).mkdir()
+        (ws / "instances" / name / ".env").write_text("SERVICENOW_INSTANCE_URL=https://x.invalid\n", encoding="utf-8")
+    (ws / "instances" / "notes-only").mkdir()
+    check("Only folders holding a .env count as instances", srv.workspace_instances(str(ws)) == ["dev", "test"])
+    path, problem = srv.resolve_env_file(str(ws))
+    check("Several instances and none chosen: refuses to guess",
+          path is None and "dev, test" in problem and "--use" in problem, str(problem))
+
+    check("--use rejects a name that is not an instance", setup_mod._use_instance(ws, "prod") == 2 and not (ws / ".sn-instance").exists())
+    check("--use records the choice", setup_mod._use_instance(ws, "test") == 0)
+    path, problem = srv.resolve_env_file(str(ws))
+    check("The chosen instance is the one loaded", path == str(ws / "instances" / "test" / ".env") and problem is None, str((path, problem)))
+    ignored = (ws / ".gitignore").read_text(encoding="utf-8").split()
+    check("The choice and the credentials are kept out of git", ".env" in ignored and ".sn-instance" in ignored, str(ignored))
+
+    (ws / ".sn-instance").write_text("../../etc\n", encoding="utf-8")
+    path, problem = srv.resolve_env_file(str(ws))
+    check("A choice that is not an instance name loads nothing", path is None and "--use" in problem, str((path, problem)))
+
+    (ws / ".env").write_text("SERVICENOW_INSTANCE_URL=https://root.invalid\n", encoding="utf-8")
+    path, problem = srv.resolve_env_file(str(ws))
+    check("A .env in the folder itself still wins", path == str(ws / ".env"), str(path))
+    path, problem = srv.resolve_env_file(str(ws), "C:/elsewhere/.env")
+    check("--env-file wins over everything", path == "C:/elsewhere/.env")
+
+print("\n--- Setup wizard: a .env value is read back as typed ---")
+BS, DQ = chr(92), chr(34)
+tricky = ["plain", "p#ss", "a b", "it's", "say " + DQ + "hi" + DQ, "back" + BS + "slash", "$HOME ${X}",
+          " lead", "trail ", "end" + BS, "#", BS + DQ, "p#ss " + DQ + "w" + DQ + " " + BS + "1 ${X}"]
+wrong = [v for v in tricky
+         if dotenv_values(stream=io.StringIO("K=" + setup_mod.env_value(v) + "\n"), interpolate=False).get("K") != v]
+check("Every tricky password survives the wizard's .env", not wrong, str(wrong))
+
 print("\n" + "=" * 60)
 print(f"Results: {passed} passed, {failed} failed")
 if failed:

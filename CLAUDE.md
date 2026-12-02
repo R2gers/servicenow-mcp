@@ -57,6 +57,10 @@ servicenow-mcp-setup --allow-write theirinstance.service-now.com
 
 **NEVER run that command yourself, and never create or edit `~/.servicenow-mcp/policy.json`, the system policy file, or `SERVICENOW_READ_ONLY` / `SERVICENOW_UPDATE_SET_CHECK` in `.env`.** Those are how the user tells the server what Claude may do.
 
+### Step 3c -- Team workspaces
+
+In a folder with an `instances/` directory and no `.env` of its own, the server loads `instances/<name>/.env`: the only instance there, or the one chosen with `servicenow-mcp-setup --use <name>` (kept in `.sn-instance`). The user adds one with `servicenow-mcp-setup --add-instance <name>` in their own terminal: it runs the password wizard. **NEVER create or edit `.sn-instance` yourself**: which instance is worked on is the user's decision.
+
 ### Step 4 -- Restart Claude Code
 
 Tell the user: "Restart Claude Code for the MCP server to load. After restart, I'll have access to ServiceNow tools."

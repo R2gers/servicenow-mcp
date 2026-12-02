@@ -26,8 +26,12 @@ If `sn_get_context` reports a problem, stop and tell the developer how to fix it
 | Instance is read-only | Nothing, if that is intended. To allow writes on a non-production instance they run `servicenow-mcp-setup --allow-write <host>` in their own terminal and restart Claude Code |
 | Update set is Default, or not in progress, or none chosen | Pick or create an in-progress update set in the ServiceNow update set picker |
 | Record belongs to another application | Switch application in the ServiceNow application picker |
+| HTTP 401 although the login works in the browser | The instance refuses basic auth on the API: add the role `snc_basic_auth_api_access` to the user, or connect with OAuth |
+| "several instances and none is chosen" | In a team workspace they run `servicenow-mcp-setup --use <name>` in their own terminal and restart Claude Code |
 
-The server enforces all three. Never try to get around a `BLOCKED:` error, and never edit `.env`, `guards.json` or a policy file to change what you are allowed to do.
+The server enforces all three. Never try to get around a `BLOCKED:` error, and never edit `.env`, `.sn-instance`, `guards.json` or a policy file to change what you are allowed to do.
+
+**If the create and update tools are missing**, the instance is read-only for you. Say so and stop. Never write to ServiceNow another way (a script, curl, the REST API with the credentials from `.env`): that skips every safeguard.
 
 After each write, the result's `captured_in` shows the update set and application it landed in. Use that for the session recap.
 

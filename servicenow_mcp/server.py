@@ -68,6 +68,63 @@ def _check_for_updates():
         pass
 
 
+INSTANCE_FILE = ".sn-instance"
+INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def workspace_instances(folder: str) -> list[str]:
+    """Names under <folder>/instances that hold a .env, sorted."""
+    root = os.path.join(folder, "instances")
+    if not os.path.isdir(root):
+        return []
+    return sorted(
+        name for name in os.listdir(root)
+        if INSTANCE_NAME_RE.fullmatch(name) and os.path.isfile(os.path.join(root, name, ".env"))
+    )
+
+
+def resolve_env_file(folder: str, explicit: str | None = None) -> tuple[str | None, str | None]:
+    """Which .env this folder works on. Returns (path, problem); one of them is None.
+
+    1. --env-file, when given.
+    2. <folder>/.env: one folder, one instance.
+    3. A team workspace: <folder>/instances/<name>/.env, where <name> is the one
+       instance there, or the one the developer chose with `servicenow-mcp-setup
+       --use <name>` (kept in .sn-instance, which is not committed).
+    """
+    if explicit:
+        return explicit, None
+    direct = os.path.join(folder, ".env")
+    if os.path.exists(direct) or not os.path.isdir(os.path.join(folder, "instances")):
+        return direct, None
+
+    names = workspace_instances(folder)
+    chosen = ""
+    try:
+        with open(os.path.join(folder, INSTANCE_FILE), encoding="utf-8") as f:
+            chosen = f.read().strip()
+    except OSError:
+        pass
+    how = "The developer runs this in their own terminal, in this folder, then restarts Claude Code"
+    if chosen:
+        if chosen in names:
+            return os.path.join(folder, "instances", chosen, ".env"), None
+        return None, (
+            f"{INSTANCE_FILE} names the instance '{chosen[:64]}', but instances/ holds no such instance "
+            f"with a .env (found: {', '.join(names) or 'none'}). {how}: servicenow-mcp-setup --use <name>"
+        )
+    if len(names) == 1:
+        return os.path.join(folder, "instances", names[0], ".env"), None
+    if not names:
+        return None, (
+            f"This workspace has no instance yet. {how}: servicenow-mcp-setup --add-instance <name>"
+        )
+    return None, (
+        f"This workspace holds several instances ({', '.join(names)}) and none is chosen. "
+        f"{how}: servicenow-mcp-setup --use <name>"
+    )
+
+
 def _load_env():
     """Resolve and load .env. Never crashes — sets _env_error if something is wrong."""
     global _env_loaded, _env_error
@@ -76,8 +133,11 @@ def _load_env():
     parser.add_argument("--env-file", default=None)
     args, _ = parser.parse_known_args()
 
-    cwd_env = os.path.join(os.getcwd(), ".env")
-    env_file = args.env_file or cwd_env
+    env_file, problem = resolve_env_file(os.getcwd(), args.env_file)
+    if problem:
+        _env_error = problem
+        print(f"servicenow-mcp: WARNING - {_env_error}", file=sys.stderr)
+        return
 
     if not os.path.exists(env_file):
         _env_error = (
@@ -116,7 +176,7 @@ def _require_env():
     if not _env_loaded:
         raise RuntimeError(
             f"ServiceNow credentials not configured. {_env_error or ''}\n"
-            f"Create a .env file in your project folder and restart Claude Code."
+            f"Restart Claude Code once that is done. Do not create or edit a .env yourself."
         )
 
 
@@ -232,6 +292,12 @@ At the START of every session that will use ServiceNow tools:
 4. If it reports problems (Default update set, update set not in progress, read-only instance), tell the developer and let them fix it in ServiceNow. Never try to work around a `BLOCKED:` error, and never edit `.env`, `guards.json` or policy files yourself.
 
 The server enforces this too: configuration writes are refused when they would land in a Default update set or in a different application than the record belongs to.
+
+### If the create and update tools are missing
+The instance is read-only for you: the developer has not approved it for writes, and the server then does not offer its write tools at all. Say so and stop. NEVER write to ServiceNow by any other route (a script, curl, the REST API with the credentials in `.env`, another tool): that skips the read-only rule, the table guards, the update set check and the developer's confirmation. The developer approves a non-production instance with `servicenow-mcp-setup --allow-write <host>` in their own terminal, then restarts Claude Code.
+
+### Team workspaces
+In a folder that has an `instances/` directory, the server works on `instances/<name>/.env`: the only instance there, or the one the developer chose with `servicenow-mcp-setup --use <name>`. `sn_get_context` shows which host that is. Switching instance is the developer's decision: never write `.sn-instance` yourself.
 
 ### Service Portal Page + Widget Creation (CRITICAL)
 When placing a widget on a Service Portal page, you MUST create the full hierarchy:
@@ -535,24 +601,53 @@ def _error_message(resp) -> str:
     return " | ".join(parts)
 
 
-def _request(method: str, path: str, *, params: dict | None = None, json_body: dict | None = None) -> Any:
-    """Single entry point for every ServiceNow API call: timeout, no redirects, real errors."""
+_RETRY_STATUS = frozenset({500, 502, 503, 504})
+
+
+def _retries() -> int:
     try:
-        resp = requests.request(
-            method, f"{_base()}{path}",
-            headers=_headers(), params=params, json=json_body,
-            timeout=_timeout(), allow_redirects=False,
-        )
-    except requests.Timeout:
-        raise RuntimeError(
-            f"ServiceNow did not answer within {_timeout():g}s ({method} {path}). "
-            f"Narrow the query or raise SERVICENOW_TIMEOUT in .env."
-        ) from None
-    except requests.RequestException as e:
-        raise RuntimeError(f"Could not reach ServiceNow ({type(e).__name__}): {e}") from None
+        return max(0, min(int(os.environ.get("SERVICENOW_RETRIES", "2")), 5))
+    except ValueError:
+        return 2
+
+
+def _sleep(attempt: int):
+    import time
+    time.sleep(attempt)
+
+
+def _request(method: str, path: str, *, params: dict | None = None, json_body: dict | None = None) -> Any:
+    """Single entry point for every ServiceNow API call: timeout, no redirects, real errors.
+
+    A read that the instance answers with a server error is tried again: instances,
+    Personal Developer Instances above all, return a passing 500 now and then. A write
+    is never repeated, because the instance may have applied it before failing.
+    """
+    tries = 1 + (_retries() if method == "GET" else 0)
+    for attempt in range(1, tries + 1):
+        try:
+            resp = requests.request(
+                method, f"{_base()}{path}",
+                headers=_headers(), params=params, json=json_body,
+                timeout=_timeout(), allow_redirects=False,
+            )
+        except requests.Timeout:
+            raise RuntimeError(
+                f"ServiceNow did not answer within {_timeout():g}s ({method} {path}). "
+                f"Narrow the query or raise SERVICENOW_TIMEOUT in .env."
+            ) from None
+        except requests.RequestException as e:
+            raise RuntimeError(f"Could not reach ServiceNow ({type(e).__name__}): {e}") from None
+        if resp.status_code not in _RETRY_STATUS or attempt == tries:
+            break
+        _sleep(attempt)
 
     if not resp.ok or 300 <= resp.status_code < 400:
-        raise RuntimeError(_error_message(resp))
+        message = _error_message(resp)
+        if resp.status_code in _RETRY_STATUS:
+            message += (f" | Tried {tries} times; the instance itself is failing." if tries > 1
+                        else " | Not retried: a write may already have been applied. Read the record before trying again.")
+        raise RuntimeError(message)
     try:
         return resp.json().get("result")
     except ValueError:

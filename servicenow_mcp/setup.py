@@ -7,6 +7,7 @@ Run: servicenow-mcp-setup --allow-write HOST  (approve one non-production instan
 
 import json
 import os
+import re
 import sys
 import shutil
 import getpass
@@ -241,9 +242,24 @@ def _install_mcp_server_fallback(python_path: str):
     print(f"  MCP server registered -> {mcp_file}")
 
 
-def _prompt_env_setup():
-    """Interactive wizard to create the .env file in the current directory."""
-    env_path = Path.cwd() / ".env"
+_PLAIN_ENV_VALUE = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+
+
+def env_value(value: str) -> str:
+    """A value as a .env line holds it, read back unchanged by the server.
+
+    Written bare, a `#` cuts the value short and a space or quote changes it, so
+    anything outside the plain set is double-quoted with `\\` and `"` escaped.
+    """
+    if _PLAIN_ENV_VALUE.fullmatch(value):
+        return value
+    backslash, quote = chr(92), chr(34)
+    return quote + value.replace(backslash, backslash * 2).replace(quote, backslash + quote) + quote
+
+
+def _prompt_env_setup(env_path: Path | None = None):
+    """Interactive wizard to create a .env: in the current directory unless a path is given."""
+    env_path = env_path or Path.cwd() / ".env"
 
     print()
     print("  ── ServiceNow Connection Setup ──")
@@ -293,8 +309,8 @@ def _prompt_env_setup():
     lines = [
         f"SERVICENOW_INSTANCE_URL={instance_url}",
         f"SERVICENOW_AUTH_TYPE={auth_type}",
-        f"SERVICENOW_USERNAME={username}",
-        f"SERVICENOW_PASSWORD={password}",
+        f"SERVICENOW_USERNAME={env_value(username)}",
+        f"SERVICENOW_PASSWORD={env_value(password)}",
     ]
 
     if auth_type == "oauth":
@@ -311,9 +327,9 @@ def _prompt_env_setup():
         token_url = input(f"  Token URL (default: {instance_url}/oauth_token.do): ").strip()
         token_url = token_url or f"{instance_url}/oauth_token.do"
         lines.extend([
-            f"SERVICENOW_CLIENT_ID={client_id}",
-            f"SERVICENOW_CLIENT_SECRET={client_secret}",
-            f"SERVICENOW_TOKEN_URL={token_url}",
+            f"SERVICENOW_CLIENT_ID={env_value(client_id)}",
+            f"SERVICENOW_CLIENT_SECRET={env_value(client_secret)}",
+            f"SERVICENOW_TOKEN_URL={env_value(token_url)}",
         ])
 
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -361,6 +377,81 @@ def _prompt_write_access(instance_url: str):
         print(f"    servicenow-mcp-setup --allow-write {host}")
 
 
+def _argument_after(argv: list, flag: str) -> str | None:
+    index = argv.index(flag)
+    return argv[index + 1] if index + 1 < len(argv) else None
+
+
+def _ignore_local_files(folder: Path):
+    """Keep credentials and the developer's own instance choice out of git."""
+    from servicenow_mcp.server import INSTANCE_FILE
+
+    gitignore = folder / ".gitignore"
+    lines = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []
+    missing = [entry for entry in (".env", INSTANCE_FILE) if entry not in lines]
+    if missing:
+        gitignore.write_text("\n".join(lines + missing) + "\n", encoding="utf-8")
+        print(f"  Added {', '.join(missing)} to {gitignore}")
+
+
+def _use_instance(folder: Path, name: str) -> int:
+    from servicenow_mcp.server import INSTANCE_FILE, workspace_instances
+
+    names = workspace_instances(str(folder))
+    if name not in names:
+        print(f"  ERROR: instances/{name}/.env does not exist here. Instances found: {', '.join(names) or 'none'}")
+        return 2
+    (folder / INSTANCE_FILE).write_text(name + "\n", encoding="utf-8")
+    _ignore_local_files(folder)
+    print(f"  This folder now works on '{name}'. Restart Claude Code for it to take effect.")
+    return 0
+
+
+def _use_instance_command(argv: list) -> int:
+    """`servicenow-mcp-setup --use NAME` -- choose which instance of a workspace this folder works on."""
+    name = _argument_after(argv, "--use")
+    if not name:
+        print("  Usage: servicenow-mcp-setup --use <name>")
+        return 2
+    return _use_instance(Path.cwd(), name)
+
+
+def _add_instance_command(argv: list) -> int:
+    """`servicenow-mcp-setup --add-instance NAME` -- create instances/NAME/.env here with the wizard."""
+    from servicenow_mcp.server import INSTANCE_NAME_RE
+
+    name = _argument_after(argv, "--add-instance")
+    if not name or not INSTANCE_NAME_RE.fullmatch(name):
+        print("  Usage: servicenow-mcp-setup --add-instance <name>")
+        print("  The name becomes a folder: letters, digits, dots, dashes and underscores only.")
+        return 2
+    folder = Path.cwd()
+    env_path = folder / "instances" / name / ".env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    _ignore_local_files(folder)
+    _prompt_env_setup(env_path)
+    if not env_path.exists():
+        return 1
+    return _use_instance(folder, name)
+
+
+def _list_instances_command() -> int:
+    """`servicenow-mcp-setup --instances` -- list this workspace's instances and the one in use."""
+    from servicenow_mcp.server import resolve_env_file, workspace_instances
+
+    folder = Path.cwd()
+    names = workspace_instances(str(folder))
+    env_file, problem = resolve_env_file(str(folder))
+    active = Path(env_file).parent.name if env_file and not problem and Path(env_file).parent.parent.name == "instances" else None
+    for name in names:
+        print(f"  {'*' if name == active else ' '} {name}")
+    if not names:
+        print("  No instances here. Add one: servicenow-mcp-setup --add-instance <name>")
+    elif problem:
+        print(f"  {problem}")
+    return 0
+
+
 def _allow_write_command(argv: list) -> int:
     """`servicenow-mcp-setup --allow-write HOST` -- approve one instance for writes, nothing else."""
     from servicenow_mcp import policy
@@ -391,6 +482,12 @@ def main():
     if "--check" in sys.argv:
         print(json.dumps(check()))
         sys.exit(0)
+    if "--add-instance" in sys.argv:
+        sys.exit(_add_instance_command(sys.argv))
+    if "--use" in sys.argv:
+        sys.exit(_use_instance_command(sys.argv))
+    if "--instances" in sys.argv:
+        sys.exit(_list_instances_command())
 
     quick = "--quick" in sys.argv
 
